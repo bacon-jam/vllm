@@ -24,7 +24,9 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
+    StackedColumnParallelLinear,
     UnquantizedLinearMethod,
+    register_weight_loader_v2_supported_method,
 )
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.base_config import (
@@ -74,6 +76,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
@@ -83,7 +86,10 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-__all__ = ["CompressedTensorsLinearMethod"]
+__all__ = [
+    "CompressedTensorsHeterogeneousLinearMethod",
+    "CompressedTensorsLinearMethod",
+]
 
 
 def _literal_in_regex_source(literal: str) -> str:
@@ -110,20 +116,49 @@ def _render_literal(literal: str, escaped: bool) -> str:
 
 
 def _replace_literal(pattern: str, literal: str, replacement: str | None) -> str | None:
-    """Replace the first copy of `literal` in a regex pattern.
+    """Replace `literal` in a regex pattern, including leading-dot segment boundaries.
 
     A replacement of None drops the whole pattern, matching WeightsMapper
     dropping a weight whose name hits a rule mapped to None.
     """
     if literal == "":
         return pattern
-    match = re.search(_literal_in_regex_source(literal), pattern)
-    if match is None:
-        return pattern
-    if replacement is None:
-        return None
-    rendered = _render_literal(replacement, "\\" in match.group(0))
-    return pattern[: match.start()] + rendered + pattern[match.end() :]
+    lit_re = _literal_in_regex_source(literal)
+    matches = list(re.finditer(lit_re, pattern))
+    if matches:
+        if replacement is None:
+            return None
+        out: list[str] = []
+        last = 0
+        for m in matches:
+            out.append(pattern[last : m.start()])
+            out.append(_render_literal(replacement, "\\" in m.group(0)))
+            last = m.end()
+        out.append(pattern[last:])
+        return "".join(out)
+
+    # Leading-dot segment rules (e.g. ".self_attn.gate_proj") also apply when
+    # a regex omits the dot right after an anchor, group boundary, or wildcard
+    # (e.g. "re:.*self_attn\\.gate_proj$" or "re:^self_attn\\.gate_proj$").
+    if literal.startswith(".") and len(literal) > 1:
+        sub_lit = literal[1:]
+        boundary_re = r"(?:^|(?<=[(^|*+?]))" + _literal_in_regex_source(sub_lit)
+        b_matches = list(re.finditer(boundary_re, pattern))
+        if b_matches:
+            if replacement is None:
+                return None
+            sub_repl = replacement[1:] if replacement.startswith(".") else replacement
+            out = []
+            last = 0
+            for m in b_matches:
+                out.append(pattern[last : m.start()])
+                escaped = "\\" in m.group(0) or "\\" in pattern
+                out.append(_render_literal(sub_repl, escaped))
+                last = m.end()
+            out.append(pattern[last:])
+            return "".join(out)
+
+    return pattern
 
 
 def _split_regex_anchors(pattern: str) -> tuple[str, str, str]:
@@ -304,6 +339,21 @@ class CompressedTensorsConfig(QuantizationConfig):
         prefix: str,
     ) -> "QuantizeMethodBase | None":
         if isinstance(layer, LinearBase):
+            if isinstance(layer, StackedColumnParallelLinear):
+                het_method = self._get_heterogeneous_stacked_method(layer, prefix)
+                if het_method is not None:
+                    input_tfms, output_tfms = get_linear_transform_schemes(
+                        layer,
+                        prefix,
+                        self.transform_config,
+                        self.packed_modules_mapping,
+                    )
+                    if any((input_tfms, output_tfms)):
+                        return CompressedTensorsLinearTransformMethod.from_schemes(
+                            het_method, None, input_tfms, output_tfms
+                        )
+                    return het_method
+
             # collect schemes
             quant_scheme = self.get_scheme(layer=layer, layer_name=prefix)
             input_tfms, output_tfms = get_linear_transform_schemes(
@@ -1167,6 +1217,98 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         return None
 
+    @staticmethod
+    def _scheme_dict_signature(
+        scheme_dict: dict[str, QuantizationArgs | str | None] | None,
+    ) -> tuple[Any, ...] | None:
+        if scheme_dict is None or scheme_dict.get("weights") is None:
+            return None
+
+        def _args_key(args: Any) -> tuple[Any, ...] | None:
+            if args is None:
+                return None
+            if hasattr(args, "model_dump"):
+                return tuple(sorted(args.model_dump().items()))
+            return (repr(args),)
+
+        return (
+            _args_key(scheme_dict.get("weights")),
+            _args_key(scheme_dict.get("input_activations")),
+            _args_key(scheme_dict.get("output_activations")),
+            scheme_dict.get("format"),
+        )
+
+    def _get_heterogeneous_stacked_method(
+        self,
+        layer: StackedColumnParallelLinear,
+        prefix: str,
+    ) -> "CompressedTensorsHeterogeneousLinearMethod | None":
+        if not self.packed_modules_mapping or not prefix:
+            return None
+        fused = next(
+            (key for key in self.packed_modules_mapping if prefix.endswith(key)),
+            None,
+        )
+        if fused is None:
+            return None
+        # Direct ignore or exact fused-name target override preserves standard path.
+        if should_ignore_layer(prefix, ignore=self.ignore, fused_mapping={}):
+            return None
+        if prefix in self.target_scheme_map:
+            return None
+
+        sub_names = self.packed_modules_mapping[fused]
+        ckpt_sizes = getattr(layer, "_checkpoint_output_sizes", layer.output_sizes)
+        if len(sub_names) != len(ckpt_sizes):
+            return None
+
+        base_prefix = prefix[: -len(fused)]
+        unfused_names = [base_prefix + sub for sub in sub_names]
+        scheme_dicts: list[dict[str, QuantizationArgs | str | None] | None] = []
+        for unfused_name in unfused_names:
+            if should_ignore_layer(unfused_name, ignore=self.ignore, fused_mapping={}):
+                scheme_dicts.append(None)
+                continue
+            matched = find_matched_target(
+                layer_name=unfused_name,
+                module=layer,
+                targets=self.target_scheme_map.keys(),
+                fused_mapping={},
+            )
+            if matched is None:
+                scheme_dicts.append(None)
+            else:
+                sd = dict(self.target_scheme_map[matched])
+                if sd.get("format") is None:
+                    sd["format"] = self.quant_format
+                scheme_dicts.append(sd)
+
+        if all(sd is None for sd in scheme_dicts):
+            return None
+        sigs = [self._scheme_dict_signature(sd) for sd in scheme_dicts]
+        if len(set(sigs)) <= 1:
+            return None
+
+        shard_schemes: list[CompressedTensorsScheme | None] = []
+        for unfused_name, sd in zip(unfused_names, scheme_dicts, strict=True):
+            if sd is None or sd.get("weights") is None:
+                shard_schemes.append(None)
+                continue
+            scheme = self._get_scheme_from_parts(
+                weight_quant=cast(QuantizationArgs, sd["weights"]),
+                input_quant=cast(QuantizationArgs, sd.get("input_activations")),
+                output_quant=cast(
+                    QuantizationArgs | None, sd.get("output_activations")
+                ),
+                format=cast(str | None, sd.get("format")),
+                layer_name=unfused_name,
+            )
+            self._check_scheme_supported(scheme.get_min_capability())
+            shard_schemes.append(scheme)
+        return CompressedTensorsHeterogeneousLinearMethod(
+            self, shard_schemes, unfused_names
+        )
+
     def has_blocked_weights(self) -> bool:
         for scheme in self.target_scheme_map.values():
             weight_quant = scheme.get("weights")
@@ -1228,6 +1370,254 @@ class CompressedTensorsLinearMethod(LinearMethodBase):
         if scheme is None:
             raise ValueError("A scheme must be defined for each layer")
         return scheme.apply_weights(layer, x, bias=bias)
+
+
+class _HeterogeneousLinearShard(torch.nn.Module):
+    """Per-shard parameter holder for heterogeneous StackedColumnParallelLinear."""
+
+    def __init__(
+        self,
+        shard_id: str | int,
+        shard_idx: int,
+        input_size_per_partition: int,
+        output_size_per_partition: int,
+        params_dtype: torch.dtype,
+        shard_tp_rank: int,
+        shard_tp_size: int,
+    ) -> None:
+        super().__init__()
+        self.shard_id = shard_id
+        self.shard_idx = shard_idx
+        self.input_size_per_partition = input_size_per_partition
+        self.output_size_per_partition = output_size_per_partition
+        self.output_partition_sizes = [output_size_per_partition]
+        self.params_dtype = params_dtype
+        self.shard_tp_rank = shard_tp_rank
+        self.shard_tp_size = shard_tp_size
+        self.has_bias = False
+
+    def weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor):
+        if isinstance(param, BasevLLMParameter):
+            param.tp_rank = self.shard_tp_rank
+            param.tp_size = self.shard_tp_size
+            if loaded_weight.ndim == 0:
+                loaded_weight = loaded_weight.reshape(1)
+            param.load_column_parallel_weight(loaded_weight=loaded_weight)
+            return
+        output_dim = getattr(param, "output_dim", None)
+        if output_dim is not None and not getattr(param, "is_sharded_weight", False):
+            shard_size = param.data.shape[output_dim]
+            loaded_weight = loaded_weight.narrow(
+                output_dim, self.shard_tp_rank * shard_size, shard_size
+            )
+        if loaded_weight.ndim == 0:
+            loaded_weight = loaded_weight.reshape(1)
+        assert param.data.shape == loaded_weight.shape
+        param.data.copy_(loaded_weight)
+
+
+@register_weight_loader_v2_supported_method
+class CompressedTensorsHeterogeneousLinearMethod(LinearMethodBase):
+    """LinearMethod executing independent schemes per shard of a stacked layer."""
+
+    def __init__(
+        self,
+        quantization_config: CompressedTensorsConfig,
+        shard_schemes: list[CompressedTensorsScheme | None],
+        shard_names: list[str],
+    ) -> None:
+        self.quantization_config = quantization_config
+        self.shard_schemes = shard_schemes
+        self.shard_names = shard_names
+        self._unquantized_method: UnquantizedLinearMethod | None = (
+            UnquantizedLinearMethod() if any(s is None for s in shard_schemes) else None
+        )
+        self.shard_id_to_idx: dict[str | int, int] = {}
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        shard_ids = list(getattr(layer, "shard_ids", range(len(self.shard_schemes))))
+        self.shard_id_to_idx = {
+            sid: idx for idx, sid in enumerate(shard_ids[: len(self.shard_schemes)])
+        }
+        shards = torch.nn.ModuleList()
+        layer_tp_rank = getattr(layer, "tp_rank", get_tensor_model_parallel_rank())
+        layer_tp_size = getattr(
+            layer, "tp_size", get_tensor_model_parallel_world_size()
+        )
+        kv_replicas = getattr(layer, "num_kv_head_replicas", 1)
+
+        param_names: set[str] = set()
+        for idx, scheme in enumerate(self.shard_schemes):
+            sid = shard_ids[idx]
+            part_out = output_partition_sizes[idx]
+            if sid in ("k", "v") and kv_replicas > 1:
+                shard_tp_rank = layer_tp_rank // kv_replicas
+                shard_tp_size = max(1, layer_tp_size // kv_replicas)
+            else:
+                shard_tp_rank = layer_tp_rank
+                shard_tp_size = layer_tp_size
+            shard_full_out = part_out * shard_tp_size
+            shard_mod = _HeterogeneousLinearShard(
+                shard_id=sid,
+                shard_idx=idx,
+                input_size_per_partition=input_size_per_partition,
+                output_size_per_partition=part_out,
+                params_dtype=params_dtype,
+                shard_tp_rank=shard_tp_rank,
+                shard_tp_size=shard_tp_size,
+            )
+            if scheme is None:
+                assert self._unquantized_method is not None
+                self._unquantized_method.create_weights(
+                    layer=shard_mod,
+                    input_size_per_partition=input_size_per_partition,
+                    output_partition_sizes=[part_out],
+                    input_size=input_size,
+                    output_size=shard_full_out,
+                    params_dtype=params_dtype,
+                    weight_loader=shard_mod.weight_loader,
+                )
+            else:
+                scheme.create_weights(
+                    layer=shard_mod,
+                    input_size=input_size,
+                    input_size_per_partition=input_size_per_partition,
+                    output_partition_sizes=[part_out],
+                    output_size=shard_full_out,
+                    params_dtype=params_dtype,
+                    weight_loader=shard_mod.weight_loader,
+                )
+            for pname, p in shard_mod.named_parameters(recurse=False):
+                if isinstance(p, BasevLLMParameter):
+                    p.tp_rank = shard_tp_rank
+                    p.tp_size = shard_tp_size
+                if pname != "w_zp":
+                    param_names.add(pname)
+            shards.append(shard_mod)
+
+        layer.heterogeneous_shards = shards
+        layer._loaded_heterogeneous_params = set()
+        for pname in sorted(param_names):
+            if hasattr(layer, pname):
+                continue
+
+            def _make_router_loader(param_name: str):
+                def _router_loader(
+                    param: torch.nn.Parameter,
+                    loaded_weight: torch.Tensor,
+                    loaded_shard_id: Any = None,
+                ) -> None:
+                    self.load_stacked_weight(
+                        layer, param_name, loaded_weight, loaded_shard_id
+                    )
+
+                return _router_loader
+
+            router = BasevLLMParameter(
+                data=torch.empty(0, dtype=params_dtype),
+                weight_loader=_make_router_loader(pname),
+            )
+            layer.register_parameter(pname, router)
+
+        self.supports_pre_processed_weights = all(
+            (s.supports_pre_processed_weights if s is not None else True)
+            for s in self.shard_schemes
+        )
+
+    def load_stacked_weight(
+        self,
+        layer: torch.nn.Module,
+        param_name: str,
+        loaded_weight: torch.Tensor,
+        shard_id: Any,
+    ) -> list[str]:
+        layer.validate_shard_id(shard_id)
+        if shard_id is None or isinstance(shard_id, tuple):
+            pfx = getattr(layer, "prefix", "<unknown>")
+            raise ValueError(
+                f"Layer {pfx} uses heterogeneous per-shard schemes and requires "
+                f"an individual shard_id, got {shard_id!r}."
+            )
+        idx = self.shard_id_to_idx[shard_id]
+        shard_mod = layer.heterogeneous_shards[idx]
+        shard_param = getattr(shard_mod, param_name, None)
+        if shard_param is None:
+            pfx = getattr(layer, "prefix", "<unknown>")
+            raise ValueError(
+                f"Shard {shard_id!r} ({self.shard_names[idx]}) of "
+                f"{pfx} has no parameter {param_name!r}."
+            )
+        shard_param.weight_loader(shard_param, loaded_weight)
+        loaded_set = getattr(layer, "_loaded_heterogeneous_params", None)
+        if loaded_set is None:
+            loaded_set = set()
+            layer._loaded_heterogeneous_params = loaded_set
+        loaded_set.add((idx, param_name))
+        return [param_name, f"heterogeneous_shards.{idx}.{param_name}"]
+
+    def pop_missing_shards(self, layer: torch.nn.Module) -> list[str]:
+        loaded = getattr(layer, "_loaded_heterogeneous_params", set())
+        layer._loaded_heterogeneous_params = set()
+        if not loaded:
+            return []
+        missing: list[str] = []
+        shard_ids = list(getattr(layer, "shard_ids", range(len(self.shard_schemes))))
+        for idx, shard_mod in enumerate(layer.heterogeneous_shards):
+            sid = shard_ids[idx]
+            if not layer._get_shard_size_mapping(sid):
+                continue
+            for pname, p in shard_mod.named_parameters(recurse=False):
+                if p.numel() > 0 and pname != "w_zp" and (idx, pname) not in loaded:
+                    missing.append(f"heterogeneous_shards.{idx}.{pname}.{sid}")
+        return missing
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        for scheme, shard_mod in zip(
+            self.shard_schemes, layer.heterogeneous_shards, strict=True
+        ):
+            if scheme is None:
+                assert self._unquantized_method is not None
+                self._unquantized_method.process_weights_after_loading(shard_mod)
+            else:
+                scheme.process_weights_after_loading(shard_mod)
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        outputs: list[torch.Tensor] = []
+        for scheme, shard_mod in zip(
+            self.shard_schemes, layer.heterogeneous_shards, strict=True
+        ):
+            if scheme is None:
+                assert self._unquantized_method is not None
+                outputs.append(self._unquantized_method.apply(shard_mod, x, bias=None))
+            else:
+                outputs.append(scheme.apply_weights(shard_mod, x, bias=None))
+        pad = getattr(layer, "padding_size", 0)
+        if pad:
+            outputs.append(
+                torch.zeros(
+                    (*x.shape[:-1], pad),
+                    dtype=outputs[0].dtype,
+                    device=outputs[0].device,
+                )
+            )
+        output = torch.cat(outputs, dim=-1)
+        if bias is not None:
+            output.add_(bias)
+        return output
 
 
 class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):

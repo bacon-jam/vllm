@@ -743,12 +743,16 @@ class StackedColumnParallelLinear(ColumnParallelLinear):
         nothing was loaded into is left to the loader's parameter-level check.
         """
         loaded, self.loaded_shard_ids = self.loaded_shard_ids, {}
-        return [
+        missing = [
             f"{name}.{shard}"
             for name, shards in loaded.items()
             for shard in self.shard_ids
             if shard not in shards and self._get_shard_size_mapping(shard)
         ]
+        quant_method = getattr(self, "quant_method", None)
+        if hasattr(quant_method, "pop_missing_shards"):
+            missing.extend(quant_method.pop_missing_shards(self))
+        return missing
 
 
 class MergedColumnParallelLinear(StackedColumnParallelLinear):
@@ -1067,8 +1071,18 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
+        quant_method = getattr(self, "quant_method", None)
         for name, loaded_weight in weights:
             shard_id = getattr(loaded_weight, "shard_id", None)
+            if (
+                hasattr(quant_method, "load_stacked_weight")
+                and name != "bias"
+                and "." not in name
+            ):
+                yield from quant_method.load_stacked_weight(
+                    self, name, loaded_weight, shard_id
+                )
+                continue
             self.validate_shard_id(shard_id)
             # Load into self if name is not an attr of self or its submodules
             param: Parameter
@@ -1415,8 +1429,18 @@ class QKVParallelLinear(StackedColumnParallelLinear):
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
+        quant_method = getattr(self, "quant_method", None)
         for name, loaded_weight in weights:
             shard_id = getattr(loaded_weight, "shard_id", None)
+            if (
+                hasattr(quant_method, "load_stacked_weight")
+                and name != "bias"
+                and "." not in name
+            ):
+                yield from quant_method.load_stacked_weight(
+                    self, name, loaded_weight, shard_id
+                )
+                continue
             self.validate_shard_id(shard_id)
             # Load into self if name is not an attr of self or its submodules
             param: Parameter

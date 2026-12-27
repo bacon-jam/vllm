@@ -102,10 +102,15 @@ def find_matched_target(
     if layer_name is None:
         layer_name = ""
 
+    target_list = list(targets)
+    exact_targets = [t for t in target_list if not t.startswith("re:")]
+    regex_targets = [t for t in target_list if t.startswith("re:")]
+
     matched_target = (
-        _find_first_match(layer_name, targets)
-        or _match_fused_layer(layer_name, targets, fused_mapping)
-        or _find_first_match(module.__class__.__name__, targets, True)
+        _find_first_match(layer_name, exact_targets)
+        or _find_first_match(layer_name, regex_targets)
+        or _match_fused_layer(layer_name, target_list, fused_mapping)
+        or _find_first_match(module.__class__.__name__, exact_targets, True)
     )
 
     return matched_target
@@ -159,14 +164,17 @@ def _match_fused_layer(
         return None
 
     # expand path of unfused components
-    unfused_paths = [
-        layer_name.replace(fused, unfused) for unfused in fused_mapping[fused]
-    ]
+    prefix = layer_name[: -len(fused)]
+    unfused_paths = [prefix + unfused for unfused in fused_mapping[fused]]
 
-    # for each unfused component, find a match in targets
+    # for each unfused component, find a match in targets (exact before regex)
+    target_list = list(target_layers)
+    ordered_targets = [t for t in target_list if not t.startswith("re:")] + [
+        t for t in target_list if t.startswith("re:")
+    ]
     unfused_matches: list[str | None] = []
     for unfused in unfused_paths:
-        for target in target_layers:
+        for target in ordered_targets:
             if is_equal_or_regex_match(unfused, target):
                 unfused_matches.append(target)
                 break
